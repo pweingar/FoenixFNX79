@@ -543,7 +543,7 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 						ps2_ack();
 						if (!ps2_read_param(&blue)) {
 							ws2812_set_color(led_index, red, green, blue);
-							ws2812_trigger();
+//							ws2812_trigger();
 							ps2_ack();
 						}
 					}
@@ -571,6 +571,30 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 				ws2812_trigger();
 				ps2_ack();
 			}
+			break;
+
+		case 0xE3:
+			// FNXKBD-79 only: update the LEDs
+			ws2812_trigger();
+			ps2_ack();
+			break;
+
+		case 0xE4:
+			// FNXKBD-79 only: turn all LEDs on
+			for (led_index = 0; led_index < 12; led_index++) {
+				ws2812_set_state(led_index, true);
+			}
+			ws2812_trigger();
+			ps2_ack();
+			break;
+
+		case 0xE5:
+			// FNXKBD-79 only: turn all LEDs off
+			for (led_index = 0; led_index < 12; led_index++) {
+				ws2812_set_state(led_index, false);
+			}
+			ws2812_trigger();
+			ps2_ack();
 			break;
 
 		case 0xEE: //echo
