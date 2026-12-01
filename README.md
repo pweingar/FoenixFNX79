@@ -18,6 +18,7 @@ parameters for the command.
 | 0xE3    |                             | Trigger the LEDs to update       |
 | 0xE4    |                             | Turn on all the LEDs             |
 | 0xE5    |                             | Turn off all the LEDs            |
+| 0xE6	  |                             | Reply with the firmware version  |
 
 NOTE: setting the color of an LED (0xE0) just updates the internal buffers now.
       To actually change the color of the physical LED, one of the other LED
@@ -54,12 +55,9 @@ For the moment, at least, MON, APP, and MENU keys are assigned to work like the 
 | Left "blank"  | 0x5a            | 0x13            |
 | Right "blank" | 0x29            | 0x53            |
 
-## To Do
+## Updating Firmware
 
-1. Adjust timing logic for PS/2 commands being sent from the host to the keyboard to better support variations from different computer's
-   implementation of the protocol.
-1. Adjust logic for the production board (when available).
-1. Create final production version of the firmware.
+For those who want the latest firmware, a new release is available as are [instructions](docs/update.md) on how to download the firmware to the keyboard.
 
 ## Acknowledgements
 

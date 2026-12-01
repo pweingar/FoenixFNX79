@@ -597,6 +597,14 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 			ps2_ack();
 			break;
 
+		case 0xE6:
+			// FNXKBD-79 only: reply with the Foenix Keyboard firmware version number
+			ps2_ack();
+			delayMicroseconds(BYTE_INTERVAL_MICROS);
+			ps2_write(0x01);
+			delayMicroseconds(BYTE_INTERVAL_MICROS);
+			break;
+
 		case 0xEE: //echo
 			//ack();
 			delayMicroseconds(BYTE_INTERVAL_MICROS);
