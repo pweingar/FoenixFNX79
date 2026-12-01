@@ -33,6 +33,9 @@ typedef struct pixel_rgb_s {
 #define BYTE_PER_PIXEL	(3)
 #define WRITE_BUF_LEN	(NUM_PIXELS * BYTE_PER_PIXEL * 2)
 
+// An update takes about 1 ms; give up on the DMA if it takes much longer than that
+#define WS2812_UPDATE_TIMEOUT_MS	10
+
 
 // WS2812 duty cycle timing constants for 0 and 1
 const uint8_t NEOPIXEL_ZERO = 12;
@@ -155,11 +158,9 @@ void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim) {
 
 	} else if (dma_led_index < NUM_PIXELS + 2) {
 		// Last two transfers are resets. 64 * 1.25 us = 80 us == good enough reset
-		// First half reset zero fill
+		// Second half reset zero fill (0 duty cycle holds the line low)
 		for (uint8_t i = 0; i < WRITE_BUF_LEN / 2; i++) {
-			buffer = ws2812_buffer_byte(buffer, 0);
-			buffer = ws2812_buffer_byte(buffer, 0);
-			buffer = ws2812_buffer_byte(buffer, 0);
+			buffer[i] = 0;
 		}
 
 		dma_led_index++;
@@ -227,7 +228,18 @@ void ws2812_update() {
 		}
 	}
 
-	while (ws2812_dma_running) ;
+	// Wait for the transfer to finish (about 1 ms), but don't hang if the DMA stalls
+	uint32_t start = HAL_GetTick();
+	while (ws2812_dma_running) {
+		if ((HAL_GetTick() - start) > WS2812_UPDATE_TIMEOUT_MS) {
+			// Stalled: stop the DMA, and try the update again next time round
+			HAL_TIM_PWM_Stop_DMA(&htim1, TIM_CHANNEL_2);
+			ws2812_dma_running = false;
+			ws2812_needs_update = true;
+			stat_led_set(0, false);
+			break;
+		}
+	}
 }
 
 /**

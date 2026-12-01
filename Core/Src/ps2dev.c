@@ -24,6 +24,7 @@
 
 #include "ps2dev.h"
 #include "main.h"
+#include "ws2812.h"
 
 //Enable serial debug mode?
 //#define _PS2DBG Serial
@@ -52,8 +53,12 @@
 #define EABORT		-1
 #define ETIMEOUT	-2
 #define ECANCEL		-3
+// Longest we keep retrying a send while the host holds off the bus (ms)
+#define PS2_SEND_TIMEOUT_MS	100
 
-const uint8_t keyboard_type = 0xf0;
+#define EPARITY		-4	// byte from host failed the parity or stop bit check (0xFE already sent)
+
+const uint8_t keyboard_type = 0x83;
 
 const uint8_t keyboard_version = 0x01;
 
@@ -113,6 +118,7 @@ static int _ps2data_out;
 static bool handling_io_abort;
 static uint8_t leds;
 static short scan_code_set;
+static uint8_t last_byte_sent = 0xFA;	// last byte successfully sent to the host (for 0xFE resend)
 
 /*
  * according to some code I saw, these functions will
@@ -162,6 +168,7 @@ void delay(int ms) {
 int ps2_write(uint8_t data) {
 	uint8_t i;
 	uint8_t parity = 1;
+	const uint8_t sent_byte = data;
 
 #ifdef _PS2DBG
 	_PS2DBG.print(F("sending "));
@@ -228,6 +235,8 @@ int ps2_write(uint8_t data) {
 
 	delayMicroseconds(BYTEWAIT);
 
+	last_byte_sent = sent_byte;
+
 #ifdef _PS2DBG
 	_PS2DBG.print(F("sent "));
 	_PS2DBG.println(data,HEX);
@@ -250,6 +259,16 @@ int ps2_available() {
 	//delayMicroseconds(BYTEWAIT);
 	return ((digitalRead(_ps2data_in) == LOW) || (digitalRead(_ps2clk_in) == LOW) );
 }
+
+// True while a send sequence may keep retrying: not while we are already servicing a
+// host command from inside a retry, and not for longer than PS2_SEND_TIMEOUT_MS.
+// Called on every retry, so it also keeps the watchdog fed during the (bounded) wait.
+static bool ps2_retry_more(uint32_t start) {
+	watchdog_refresh();
+	return !handling_io_abort && ((uint32_t)millis() - start) < PS2_SEND_TIMEOUT_MS;
+}
+
+void ps2_resend(void);
 
 int ps2_read(uint8_t * value) {
 	unsigned int data = 0x00;
@@ -313,6 +332,23 @@ int ps2_read(uint8_t * value) {
 	gohi(_ps2clk_out);
 	delayMicroseconds(CLKHALF);
 
+	// The host releases the data line for the stop bit, so it should now read high.
+	bool stop_ok = (digitalRead(_ps2data_in) == HIGH);
+	if (!stop_ok) {
+		// Framing error. Like the original IBM keyboards, keep clocking (but only
+		// for a bounded number of clocks) until the host releases the data line,
+		// so that the ACK below lands on the right clock.
+		for (uint8_t extra = 0; extra < 8 && digitalRead(_ps2data_in) == LOW; extra++) {
+			delayMicroseconds(CLKHALF);
+			golo(_ps2clk_out);
+			delayMicroseconds(CLKFULL);
+			gohi(_ps2clk_out);
+			delayMicroseconds(CLKHALF);
+			if (digitalRead(_ps2clk_in) == LOW) { /* I/O request from host */
+				return EABORT;
+			}
+		}
+	}
 
 	delayMicroseconds(CLKHALF);
 	golo(_ps2data_out);
@@ -333,11 +369,14 @@ int ps2_read(uint8_t * value) {
 	_PS2DBG.print(F(" calculated parity "));
 	_PS2DBG.println(received_parity,BIN);
 #endif
-	if (received_parity == calculated_parity) {
+	if ((received_parity == calculated_parity) && stop_ok) {
 		return ENOERR;
-	} else {
-		return ECANCEL;
 	}
+
+	// Parity or framing error: the frame itself was acknowledged on the line above,
+	// but the byte is bad, so ask the host to send it again.
+	ps2_resend();
+	return EPARITY;
 }
 
 int ps2_do_read(uint8_t * value) {
@@ -364,6 +403,41 @@ void ps2_ack() {
 	return;
 }
 
+// Send 0xFE (resend): tell the host its last command was invalid or garbled
+void ps2_resend() {
+	delayMicroseconds(BYTE_INTERVAL_MICROS);
+	ps2_write(0xFE);
+	delayMicroseconds(BYTE_INTERVAL_MICROS);
+	return;
+}
+
+// Send a byte, retrying while the host holds off the bus, but give up after
+// PS2_SEND_TIMEOUT_MS instead of waiting forever. Returns ENOERR or EABORT.
+static int ps2_write_wait(uint8_t data) {
+	uint32_t start = (uint32_t)millis();
+	int ret;
+	while ((ret = ps2_write(data)) != ENOERR) {
+		if (((uint32_t)millis() - start) >= PS2_SEND_TIMEOUT_MS) {
+			break;
+		}
+		watchdog_refresh();
+		delay(1);
+	}
+	return ret;
+}
+
+// Read a command parameter byte. If it arrives corrupted, ps2_read() has already
+// asked the host to resend it, so read again (a few times) instead of giving up
+// and letting the resent byte be mistaken for a new command.
+static int ps2_read_param(uint8_t * value) {
+	int ret;
+	uint8_t attempts = 3;
+	do {
+		ret = ps2_read(value);
+	} while (ret == EPARITY && --attempts);
+	return ret;
+}
+
 int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 	uint8_t val = 0;
 	uint8_t led_index = 0;
@@ -379,14 +453,15 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 			ps2_keyboard_scan_code_set(2);
 			kbd_set_enable(true);
 			*leds_ = 0;
-			ps2_ack();
 			//the while loop lets us wait for the host to be ready
-			while (ps2_write(0xFA) != 0) delay(1); //send ACK
-			while (ps2_write(0xAA) != 0) delay(1); // send BAT_SUCCESS
+			ps2_write_wait(0xFA); //send ACK
+			ps2_write_wait(0xAA); // send BAT_SUCCESS
 			break;
 
-		case 0xFE: //resend
-			ps2_ack();
+		case 0xFE: //resend: retransmit the last byte sent (no ACK)
+			delayMicroseconds(BYTE_INTERVAL_MICROS);
+			ps2_write(last_byte_sent);
+			delayMicroseconds(BYTE_INTERVAL_MICROS);
 			break;
 
 		case 0xF6: //set defaults
@@ -412,7 +487,7 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 
 		case 0xF3: //set typematic rate
 			ps2_ack();
-			if (!ps2_read(&val)) {
+			if (!ps2_read_param(&val)) {
 				// Extract the delay and repeat codes from the parameter byte
 				// And convert them to delays in milliseconds
 				delay_ms = ps2_delay_ms[(val >> 5) & 0x03];
@@ -426,18 +501,19 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 
 		case 0xF2: //get device id
 			ps2_ack();
+			uint32_t retry_start0 = (uint32_t)millis();
 			do {
 				// ensure ID gets written, some hosts may be sensitive
 				if (ps2_do_write(0xAB) == EABORT) continue;
 				// this is critical for combined ports (they decide mouse/kb on this)
 				if (ps2_do_write(keyboard_type) == EABORT) continue;
 				break;
-			} while (!handling_io_abort);
+			} while (ps2_retry_more(retry_start0));
 			break;
 
 		case 0xF0: //set scan code set
 			ps2_ack();
-			if (!ps2_read(&val)) {
+			if (!ps2_read_param(&val)) {
 				if ((val == 1) || (val == 2)) {
 					ps2_keyboard_scan_code_set(val);
 					ps2_ack();
@@ -448,6 +524,9 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 					} else {
 						ps2_do_write(0x41);
 					}
+				} else {
+					// Unsupported scan code set (e.g. 3)
+					ps2_resend();
 				}
 			}
 			break;
@@ -456,14 +535,15 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 			// FNXKBD-79 only: set RGB LED color
 			// Parameters: LED#, RED, GREEN, BLUE
 			ps2_ack();
-			if (!ps2_read(&led_index)) {
+			if (!ps2_read_param(&led_index)) {
 				ps2_ack();
-				if (!ps2_read(&red)) {
+				if (!ps2_read_param(&red)) {
 					ps2_ack();
-					if (!ps2_read(&green)) {
+					if (!ps2_read_param(&green)) {
 						ps2_ack();
-						if (!ps2_read(&blue)) {
+						if (!ps2_read_param(&blue)) {
 							ws2812_set_color(led_index, red, green, blue);
+//							ws2812_trigger();
 							ps2_ack();
 						}
 					}
@@ -475,8 +555,9 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 			// FNXKBD-79 only: turn RGB LED on
 			// Parameters: LED#
 			ps2_ack();
-			if(!ps2_read(&led_index)) {
+			if(!ps2_read_param(&led_index)) {
 				ws2812_set_state(led_index, true);
+				ws2812_trigger();
 				ps2_ack();
 			}
 			break;
@@ -485,10 +566,43 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 			// FNXKBD-79 only: turn RGB LED off
 			// Parameters: LED#
 			ps2_ack();
-			if(!ps2_read(&led_index)) {
+			if(!ps2_read_param(&led_index)) {
 				ws2812_set_state(led_index, false);
+				ws2812_trigger();
 				ps2_ack();
 			}
+			break;
+
+		case 0xE3:
+			// FNXKBD-79 only: update the LEDs
+			ws2812_trigger();
+			ps2_ack();
+			break;
+
+		case 0xE4:
+			// FNXKBD-79 only: turn all LEDs on
+			for (led_index = 0; led_index < 12; led_index++) {
+				ws2812_set_state(led_index, true);
+			}
+			ws2812_trigger();
+			ps2_ack();
+			break;
+
+		case 0xE5:
+			// FNXKBD-79 only: turn all LEDs off
+			for (led_index = 0; led_index < 12; led_index++) {
+				ws2812_set_state(led_index, false);
+			}
+			ws2812_trigger();
+			ps2_ack();
+			break;
+
+		case 0xE6:
+			// FNXKBD-79 only: reply with the Foenix Keyboard firmware version number
+			ps2_ack();
+			delayMicroseconds(BYTE_INTERVAL_MICROS);
+			ps2_write(0x01);
+			delayMicroseconds(BYTE_INTERVAL_MICROS);
 			break;
 
 		case 0xEE: //echo
@@ -500,9 +614,9 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 
 		case 0xED: //set/reset LEDs
 			//ack();
-			while (ps2_write(0xFA) != 0) delay(1);
-			if(!ps2_read(&leds)) {
-				ps2_write(0xFA);
+			ps2_write_wait(0xFA);
+			if(!ps2_read_param(&leds)) {
+				ps2_ack();
 			}
 #ifdef _PS2DBG
 			_PS2DBG.print("LEDs: ");
@@ -511,6 +625,10 @@ int ps2_keyboard_reply(uint8_t cmd, uint8_t * leds_) {
 #endif
 			*leds_ = leds;
 			return 1;
+			break;
+
+		default: //unknown command: ask the host to resend
+			ps2_resend();
 			break;
 	}
 	return 0;
@@ -540,15 +658,17 @@ void ps2_keyboard_scan_code_set(short set) {
 // Presses then releases one of the non-special characters
 int ps2_keyboard_mkbrk(uint8_t code)
 {
+	uint32_t retry_start1 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(code) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start1));
+	uint32_t retry_start2 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xF0) == EABORT) continue;
 		if (ps2_do_write(code) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start2));
 
   return 0;
 }
@@ -556,10 +676,11 @@ int ps2_keyboard_mkbrk(uint8_t code)
 // Presses one of the non-special characters
 int ps2_keyboard_press(uint8_t code)
 {
+	uint32_t retry_start3 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(code) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start3));
 
 	return 0;
 }
@@ -567,6 +688,7 @@ int ps2_keyboard_press(uint8_t code)
 // Releases one of the non-special characters
 int ps2_keyboard_release(uint8_t code)
 {
+	uint32_t retry_start4 = (uint32_t)millis();
 	do {
 		if (scan_code_set == 1) {
 			if (ps2_do_write(code | 0x80) == EABORT) continue;
@@ -576,7 +698,7 @@ int ps2_keyboard_release(uint8_t code)
 			if (ps2_do_write(code) == EABORT) continue;
 		}
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start4));
 
 	return 0;
 }
@@ -584,11 +706,12 @@ int ps2_keyboard_release(uint8_t code)
 // Presses one of the special characters
 int ps2_keyboard_press_special(uint8_t code)
 {
+	uint32_t retry_start5 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xe0) == EABORT) continue;
 		if (ps2_do_write(code) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start5));
 
 	return 0;
 }
@@ -596,10 +719,11 @@ int ps2_keyboard_press_special(uint8_t code)
 // Releases one of the special characters
 int ps2_keyboard_release_special(uint8_t code)
 {
+	uint32_t retry_start6 = (uint32_t)millis();
 	do {
 		if (scan_code_set == 1) {
 			if (ps2_do_write(0xe0) == EABORT) continue;
-			if (ps2_do_write(code & 0x80) == EABORT) continue;
+			if (ps2_do_write(code | 0x80) == EABORT) continue;
 
 		} else {
 			if (ps2_do_write(0xe0) == EABORT) continue;
@@ -607,7 +731,7 @@ int ps2_keyboard_release_special(uint8_t code)
 			if (ps2_do_write(code) == EABORT) continue;
 		}
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start6));
 
 	return 0;
 }
@@ -615,17 +739,19 @@ int ps2_keyboard_release_special(uint8_t code)
 // Presses then releases one of the special characters
 int ps2_keyboard_special_mkbrk(uint8_t code)
 {
+	uint32_t retry_start7 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xe0) == EABORT) continue;
 		if (ps2_do_write(code) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start7));
+	uint32_t retry_start8 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xe0) == EABORT) continue;
 		if (ps2_do_write(0xf0) == EABORT) continue;
 		if (ps2_do_write(code) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start8));
 
 	return 0;
 }
@@ -633,13 +759,14 @@ int ps2_keyboard_special_mkbrk(uint8_t code)
 // Presses Printscreen
 int ps2_keyboard_press_printscreen()
 {
+	uint32_t retry_start9 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xe0) == EABORT) continue;
 		if (ps2_do_write(0x12) == EABORT) continue;
 		if (ps2_do_write(0xe0) == EABORT) continue;
 		if (ps2_do_write(0x7c) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start9));
 
 
 	return 0;
@@ -648,6 +775,7 @@ int ps2_keyboard_press_printscreen()
 // Releases Printscreen
 int ps2_keyboard_release_printscreen()
 {
+	uint32_t retry_start10 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xe0) == EABORT) continue;
 		if (ps2_do_write(0xf0) == EABORT) continue;
@@ -656,7 +784,7 @@ int ps2_keyboard_release_printscreen()
 		if (ps2_do_write(0xf0) == EABORT) continue;
 		if (ps2_do_write(0x12) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start10));
 
 	return 0;
 }
@@ -673,12 +801,14 @@ int ps2_keyboard_mkbrk_printscreen()
 // Presses/Releases Pause/Break
 int ps2_keyboard_pausebreak()
 {
+	uint32_t retry_start11 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xe1) == EABORT) continue;
 		if (ps2_do_write(0x14) == EABORT) continue;
 		if (ps2_do_write(0x77) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start11));
+	uint32_t retry_start12 = (uint32_t)millis();
 	do {
 		if (ps2_do_write(0xe1) == EABORT) continue;
 		if (ps2_do_write(0xf0) == EABORT) continue;
@@ -686,7 +816,7 @@ int ps2_keyboard_pausebreak()
 		if (ps2_do_write(0xe0) == EABORT) continue;
 		if (ps2_do_write(0x77) == EABORT) continue;
 		break;
-	} while (!handling_io_abort);
+	} while (ps2_retry_more(retry_start12));
 
 	return 0;
 }

@@ -85,6 +85,10 @@ const uint8_t KEY_NO_MAKE = 0x40;
 const uint8_t KEY_NO_BREAK = 0x20;
 const uint8_t KEY_NO_REPEAT	= 0x10;
 
+// Marks "no key is repeating" in last_pressed. Matrix position 0 is a real key (ESC),
+// and positions never get above 0x5F, so 0xFF can't be confused with a key.
+#define NO_KEY			0xFF
+
 const uint8_t KEY_ACK = 0xFA;
 const uint8_t KEY_RESEND = 0xFE;
 
@@ -181,7 +185,7 @@ volatile short send_repeat;				// Flag to indicate if the main loop should send 
 
 long delay_initial;						// Delay while a key is held down before it starts repeating (in ms)
 long delay_repeat;						// Delay between repeats for the held down key (in ms)
-uint8_t last_pressed;					// The scan code of the last (and currently) pressed key
+uint8_t last_pressed;					// The matrix position of the last (and currently) pressed key, or NO_KEY
 
 uint8_t is_scan_disabled = 0;			// Scanning is disabled if this is TRUE
 
@@ -196,7 +200,7 @@ uint8_t p_key_state[NUM_KEYS];
 
 uint8_t led0_state = 0;					// State of LED0 (0 = off, 1 == on)
 
-long millisecond_count = 0;
+volatile long millisecond_count = 0;	// updated in the TIM16 interrupt
 
 int	heartbeat_count = 0;				// Count of loops for the heart beat LED
 
@@ -243,6 +247,41 @@ void delayMicroseconds(uint16_t us) {
  */
 long millis() {
 	return millisecond_count;
+}
+
+//
+// Watchdog
+//
+// The independent watchdog (IWDG) resets the MCU if the main loop (or one of the bounded
+// waits in the PS/2 and LED code) stops calling watchdog_refresh(). That covers lock-ups
+// such as a stalled DMA transfer, a stuck wait loop, Error_Handler() or a fault handler.
+//
+// The IWDG runs from the ~40 kHz LSI (30-60 kHz over voltage and temperature):
+// 40 kHz / 64 = 625 Hz, so a reload of 625 is about 1 s (roughly 0.7 s to 1.3 s).
+//
+#define WATCHDOG_RELOAD	625
+
+static void watchdog_init(void) {
+	// Stop the watchdog counting while the core is halted by the debugger,
+	// otherwise every breakpoint would end in a reset
+	__HAL_RCC_DBGMCU_CLK_ENABLE();
+	__HAL_DBGMCU_FREEZE_IWDG();
+
+	IWDG->KR = 0xCCCC;			// start the watchdog (this also starts the LSI)
+	IWDG->KR = 0x5555;			// unlock PR and RLR
+	IWDG->PR = IWDG_PR_PR_2;	// prescaler /64
+	IWDG->RLR = WATCHDOG_RELOAD;
+
+	// Wait for the new values to be latched (bounded: the watchdog is already running)
+	uint32_t start = HAL_GetTick();
+	while (IWDG->SR != 0 && (HAL_GetTick() - start) < 50) {
+	}
+
+	IWDG->KR = 0xAAAA;			// load the counter
+}
+
+void watchdog_refresh(void) {
+	IWDG->KR = 0xAAAA;
 }
 
 //
@@ -304,7 +343,7 @@ void clr_rows() {
  * @param assert TRUE (non-zero) to assert the pin, FALSE (0) to de-assert it
  */
 void set_row(short row, short assert_row) {
-	if ((row >= 0) || (row <= 5)) {
+	if ((row >= 0) && (row < NUM_ROWS)) {
 		if (assert_row) {
 			// Assert the row by lowering its pin
 			HAL_GPIO_WritePin(((GPIO_TypeDef *)row_port[row]), row_pin[row], GPIO_PIN_SET);
@@ -326,7 +365,7 @@ void set_row(short row, short assert_row) {
  * @retval TRUE (non-zero) if the column is asserted, FALSE (0) if not
  */
 int is_column_asserted(short column) {
-	if ((column >= 0) || (column <= 15)) {
+	if ((column >= 0) && (column < NUM_COLUMNS)) {
 		return (HAL_GPIO_ReadPin(((GPIO_TypeDef *)col_port[column]), col_pin[column]) == GPIO_PIN_SET);
 	} else {
 		return 0;
@@ -417,7 +456,7 @@ void process_key(short key_position, short is_pressed) {
 			// Otherwise, cancel any repeating character
 			key_repeat_delay = 0;
 			key_init_delay = 0;
-			last_pressed = 0;
+			last_pressed = NO_KEY;
 			// HAL_TIM_Base_Stop_IT(&htim16);
 		}
 
@@ -429,11 +468,14 @@ void process_key(short key_position, short is_pressed) {
 			send_key(key_position, is_pressed);
 		}
 
-		// Cancel any repeating character
-		key_repeat_delay = 0;
-		key_init_delay = 0;
-		last_pressed = 0;
-		// HAL_TIM_Base_Stop_IT(&htim16);
+		// Only the most recently pressed key repeats, so releasing any other key
+		// must not stop it. Cancel the repeat only if this was the repeating key.
+		if (key_position == last_pressed) {
+			key_repeat_delay = 0;
+			key_init_delay = 0;
+			last_pressed = NO_KEY;
+			// HAL_TIM_Base_Stop_IT(&htim16);
+		}
 	}
 }
 
@@ -517,7 +559,7 @@ void kbd_process() {
 
 		// Next... check to see if we need to repeat the last key pressed
 		if (send_repeat) {
-			if (last_pressed != 0) {
+			if (last_pressed != NO_KEY) {
 				// Send the key and reset the timers for another repeat
 				send_key(last_pressed, 1);
 				key_repeat_delay = millis() + delay_repeat;
@@ -559,7 +601,7 @@ void kbd_init() {
 
 	is_transmitting = 0;		// We're not transmitting anything yet
 
-	last_pressed = 0;			// There isn't a currently held key
+	last_pressed = NO_KEY;		// There isn't a currently held key
 	key_init_delay = 0;			// We're not waiting for the initial delay
 	key_repeat_delay = 0;		// We're not repeating
 	send_repeat = 0;			// We don't need to send a repeat
@@ -641,6 +683,9 @@ int main(void)
   ps2_init(GPIOA, PS2_CLK_IN_Pin, PS2_DATA_IN_Pin, GPIOA, PS2_CLK_OUT_Pin, PS2_DATA_OUT_Pin);
   ps2_keyboard_init();
 
+  // Everything is initialized: from here on the main loop must keep the watchdog fed
+  watchdog_init();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -650,6 +695,8 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+
+	  watchdog_refresh();
 
 	  HAL_Delay(HEARTBEAT_PERIOD);
 
@@ -693,6 +740,10 @@ int main(void)
 		  for (short i = 1; i < 12; i++) {
 			  ws2812_set_state(i, false);
 		  }
+		  // The intro leaves the CAPS LED lit and then the loop above turns it off. Show what
+		  // the host last asked for instead: a set-LEDs command can arrive while the intro is
+		  // running (e.g. from the BIOS at power-on), and would otherwise be lost.
+		  ps2_set_leds(modifier_leds);
 		  ws2812_intro_state = 0;
 		  ws2812_trigger();
 		  break;
@@ -1034,6 +1085,8 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  // Interrupts are off and the watchdog is no longer refreshed, so once the
+  // watchdog is running it resets the MCU instead of leaving the keyboard dead.
   __disable_irq();
   while (1)
   {
